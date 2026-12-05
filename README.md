@@ -1,3 +1,4 @@
+<!-- markdownlint-disable MD013 MD033 MD041 -->
 <div align="center">
 
 # AI Audio Engineer
@@ -8,7 +9,7 @@ An interactive, studio-grade audio mastering, acoustic critique, and visualizati
 [![React](https://img.shields.io/badge/React_19-20232A?style=flat-square&logo=react&logoColor=61DAFB)](https://react.dev/)
 [![Gemini API](https://img.shields.io/badge/Google_Gemini-API-4285F4?style=flat-square&logo=google&logoColor=white)](https://ai.google.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS_v4-38B2AC?style=flat-square&logo=tailwind-css&logoColor=white)](https://tailwindcss.com/)
-[![Tests](https://img.shields.io/badge/Vitest-121_passed-green?style=flat-square&logo=vitest&logoColor=white)](https://vitest.dev/)
+[![Tests](https://img.shields.io/badge/Vitest-189_passed-green?style=flat-square&logo=vitest&logoColor=white)](https://vitest.dev/)
 
 [Features](#features) • [Architecture](#architecture) • [Getting Started](#getting-started) • [Audio DSP Pipeline](#audio-dsp-pipeline) • [Mastering Standards](#mastering-standards) • [Quality Checks](#quality-checks) • [License](#license)
 
@@ -18,6 +19,7 @@ An interactive, studio-grade audio mastering, acoustic critique, and visualizati
 <img width="1200" alt="AI Audio Engineer Application Screenshot" src="./assets/screenshot.png" />
 
 </div>
+<!-- markdownlint-enable MD033 MD041 -->
 
 ---
 
@@ -89,7 +91,7 @@ flowchart TD
 | **Frontend Framework**  | [React 19](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), [Vite 8](https://vite.dev/)                      |
 | **User Interface**      | [Tailwind CSS v4](https://tailwindcss.com/), [Lucide React](https://lucide.dev/), [Motion](https://motion.dev/)                 |
 | **Audio Processing**    | Web Audio API (`AudioContext`, `OfflineAudioContext`, `BiquadFilterNode`, `DynamicsCompressorNode`, `GainNode`, `AnalyserNode`) |
-| **AI Engine**           | [`@google/genai`](https://www.npmjs.com/package/@google/genai) SDK with Google Gemini (`gemini-3.8-flash` default)              |
+| **AI Engine**           | [`@google/genai`](https://www.npmjs.com/package/@google/genai) SDK with Google Gemini (`gemini-4-hydrogen` default)             |
 | **Schema Validation**   | [Zod](https://zod.dev/) runtime validation on client and server boundaries                                                      |
 | **Backend API**         | [Express 5](https://expressjs.com/) with Vite development middleware and production static asset serving                        |
 | **Testing and Quality** | [Biome](https://biomejs.dev/) (linting and formatting), [Vitest](https://vitest.dev/) (unit and integration tests)              |
@@ -127,8 +129,8 @@ flowchart TD
 
    ```env
    GEMINI_API_KEY="your_gemini_api_key_here"
-   # Optional: customize model (defaults to gemini-3.8-flash)
-   # GEMINI_MODEL="gemini-3.8-flash"
+   # Optional: customize model (defaults to gemini-4-hydrogen)
+   # GEMINI_MODEL="gemini-4-hydrogen"
    ```
 
    > [!NOTE]
@@ -186,11 +188,11 @@ The diagnostic engine and export presets adhere to international audio engineeri
 
 Retrieves the active server runtime configuration, including the configured Gemini model identifier.
 
-**Response Payload**
+**Response Payload:**
 
 ```json
 {
-  "model": "gemini-3.8-flash"
+  "model": "gemini-4-hydrogen"
 }
 ```
 
@@ -198,7 +200,7 @@ Retrieves the active server runtime configuration, including the configured Gemi
 
 Submits extracted client-side features along with optional base64 audio data for acoustic diagnosis, scoring, and DSP parameter generation.
 
-**Request Payload**
+**Request Payload:**
 
 ```json
 {
@@ -215,18 +217,23 @@ Submits extracted client-side features along with optional base64 audio data for
     "mimeType": "audio/wav"
   },
   "base64Audio": "<base64-encoded-audio>",
-  "mimeType": "audio/wav"
+  "mimeType": "audio/wav",
+  "previewDownsampled": false
 }
 ```
 
-**Response Payload**
+> [!NOTE]
+> `previewDownsampled` is an optional boolean flag set to `true` when files over `14 MB` are anti-alias resampled client-side to a `16 kHz` mono WAV preview for cloud upload, instructing Gemini to rely on the full-resolution `features` metrics for high-frequency filtering and treble EQ.
+
+**Response Payload:**
+
 Returns a validated JSON object with `score` (0–100), `critique` breakdown (hiss, hum, clipping, dynamics, room), `masteringPlan` DSP parameters, `reportMarkdown`, and the `model` identifier used.
 
 ### `POST /api/refine`
 
 Adjusts the active mastering plan using conversational natural language instructions.
 
-**Request Payload**
+**Request Payload:**
 
 ```json
 {
@@ -236,7 +243,8 @@ Adjusts the active mastering plan using conversational natural language instruct
 }
 ```
 
-**Response Payload**
+**Response Payload:**
+
 Returns updated `masteringPlan` DSP parameters and refined explanation.
 
 ## Quality Checks
@@ -249,7 +257,7 @@ Returns updated `masteringPlan` DSP parameters and refined explanation.
 | **Lint and Format**  | `npm run lint`       | Runs Biome linter and formatter validation (`--error-on-warnings`)               |
 | **Auto-Format**      | `npm run format`     | Applies Biome safe fixes and formatting across all codebase files                |
 | **Type Check**       | `npm run typecheck`  | Validates TypeScript types across frontend and backend (`tsc --noEmit`)          |
-| **Run Tests**        | `npm test`           | Runs the full Vitest suite (121 passing tests across 16 test files)              |
+| **Run Tests**        | `npm test`           | Runs the full Vitest suite (189 passing tests across 20 test files)              |
 | **Watch Tests**      | `npm run test:watch` | Runs Vitest in interactive watch mode                                            |
 
 ## License

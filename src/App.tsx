@@ -4,11 +4,13 @@
  */
 
 import {
+  AlertCircle,
   Download,
   FileText,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Send,
   ShieldAlert,
   Sliders,
@@ -30,10 +32,13 @@ import { analyzeAudio, fetchAppConfig, refineMasteringPlan } from "./lib/api";
 import { getErrorMessage } from "./lib/errors";
 import { formatBytes, formatSecs } from "./lib/format";
 import {
+  type AnalyzeRequest,
   type AnalyzeResponse,
   type AsyncStatus,
   type AudioFeatures,
   DEFAULT_GEMINI_MODEL,
+  type DecodedAudioIntake,
+  type DiagnosticTransportMeta,
   type MasteringPlan,
 } from "./types";
 
@@ -83,11 +88,20 @@ export default function App() {
 
   // Acoustic analysis and remote AI state
   const [rawAudioFeatures, setRawAudioFeatures] = useState<AudioFeatures | null>(null);
+  const [transportMeta, setTransportMeta] = useState<DiagnosticTransportMeta | null>(null);
+  const [lastAnalyzeRequest, setLastAnalyzeRequest] = useState<AnalyzeRequest | null>(null);
   const [analysisResponse, setAnalysisResponse] = useState<AnalyzeResponse | null>(null);
   const [analyzingState, setAnalyzingState] = useState<AsyncStatus>({
     loading: false,
     error: null,
   });
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      analyzeAbortRef.current?.abort();
+    };
+  }, []);
 
   // Live ticking UTC clock
   const [utcTime, setUtcTime] = useState<string>(() => formatUtcTime(new Date()));
@@ -126,47 +140,75 @@ export default function App() {
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
 
   /**
-   * Handle decoded audio file, bootstrap DSP chain, and trigger Gemini analysis.
+   * Execute backend Gemini acoustic analysis for the active payload,
+   * cancelling any stale in-flight request before starting.
    */
-  const handleAnalysisComplete = async (
-    features: AudioFeatures,
-    base64Data: string,
-    mimeTypeStr: string,
-    audioBufferObj: AudioBuffer,
-  ) => {
-    setRawAudioFeatures(features);
-    pipeline.setRawAudioBuffer(audioBufferObj);
+  const runAiAnalysis = async (request: AnalyzeRequest) => {
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
 
-    // Bootstrap Web Audio node graph
-    await pipeline.initAudioChain(audioBufferObj);
-
-    // Request AI analysis from backend
     setAnalyzingState({ loading: true, error: null });
     try {
-      const data = await analyzeAudio(features, base64Data, mimeTypeStr);
+      const data = await analyzeAudio(request, controller.signal);
+      if (controller.signal.aborted || analyzeAbortRef.current !== controller) {
+        return;
+      }
       setAnalysisResponse(data);
       if (data.model) {
         setActiveModel(data.model);
       }
       pipeline.setMasteringPlan(data.masteringPlan);
+      setAnalyzingState({ loading: false, error: null });
     } catch (err) {
+      if (controller.signal.aborted || analyzeAbortRef.current !== controller) {
+        return;
+      }
       console.error(err);
       setAnalyzingState({
         loading: false,
         error: getErrorMessage(err, "Could not analyze the audio."),
       });
-    } finally {
-      setAnalyzingState((prev) => ({ ...prev, loading: false }));
     }
+  };
+
+  /**
+   * Handle decoded audio file, bootstrap DSP chain, and trigger Gemini analysis.
+   */
+  const handleAnalysisComplete = async (intake: DecodedAudioIntake) => {
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
+
+    setRawAudioFeatures(intake.request.features);
+    setTransportMeta(intake.transportMeta);
+    setAnalysisResponse(null);
+    setLastAnalyzeRequest(intake.request);
+    pipeline.setRawAudioBuffer(intake.audioBuffer);
+
+    // Bootstrap Web Audio node graph
+    await pipeline.initAudioChain(intake.audioBuffer);
+
+    // Request AI analysis from backend
+    await runAiAnalysis(intake.request);
+  };
+
+  const handleRetryAnalysis = () => {
+    if (!lastAnalyzeRequest || analyzingState.loading) return;
+    void runAiAnalysis(lastAnalyzeRequest);
   };
 
   /**
    * Reset active audio, pipeline, and analysis data.
    */
   const handleClearAudio = () => {
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
     pipeline.resetPipeline();
     setRawAudioFeatures(null);
+    setTransportMeta(null);
+    setLastAnalyzeRequest(null);
     setAnalysisResponse(null);
+    setAnalyzingState({ loading: false, error: null });
     setUserFeedback("");
     setRefinementState({ loading: false, error: null });
   };
@@ -363,13 +405,36 @@ export default function App() {
                   <p className="text-xs font-mono text-cyan-400">
                     GEMINI AI ACOUSTIC EXPERT ASSESSING RECORDING...
                   </p>
-                  <p className="text-[10px] text-slate-500 font-sans mt-1">
-                    Generating spectral profiles, analyzing hum frequencies, and structuring DSP
-                    parameters...
+                  <p className="text-[10px] text-slate-400 font-sans mt-1">
+                    {transportMeta?.downsampled
+                      ? `Uploading optimized ${formatBytes(transportMeta.payloadSizeBytes)} 16 kHz mono preview (downsampled from ${formatBytes(transportMeta.originalSizeBytes)}) to ${activeModel}...`
+                      : "Generating spectral profiles, analyzing hum frequencies, and structuring DSP parameters..."}
                   </p>
                 </div>
               )}
             </div>
+
+            {analyzingState.error && (
+              <div
+                data-testid="analysis-error-banner"
+                className="mt-3 bg-rose-950/40 text-rose-200 border border-rose-900/60 px-4 py-3 rounded-xl text-xs flex items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertCircle size={15} className="mt-0.5 shrink-0 text-rose-400" />
+                  <span className="font-mono break-words">{analyzingState.error}</span>
+                </div>
+                {lastAnalyzeRequest && (
+                  <button
+                    type="button"
+                    onClick={handleRetryAnalysis}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-900/50 hover:bg-rose-800/60 border border-rose-700/60 rounded-lg text-[10px] font-mono font-bold text-rose-100 shrink-0 transition cursor-pointer"
+                  >
+                    <RefreshCw size={12} />
+                    Retry Analysis
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Playback Controls */}
             {pipeline.rawAudioBuffer && (
@@ -460,6 +525,7 @@ export default function App() {
             <AudioAnalyzerDeck
               onAnalysisComplete={handleAnalysisComplete}
               audioBuffer={pipeline.rawAudioBuffer}
+              transportMeta={transportMeta}
             />
           </div>
         </div>
@@ -548,102 +614,143 @@ export default function App() {
 
             {/* Tab content */}
             <div className="flex-1 overflow-y-auto pr-1 max-h-[300px]">
-              {activeReportTab === "critique" && (
-                <CritiqueView critique={analysisResponse?.critique ?? null} />
-              )}
-
-              {activeReportTab === "markdown" && (
-                <div className="bg-[#0b0e12] border border-slate-900 rounded-xl p-4 leading-relaxed max-w-full overflow-x-hidden">
-                  {analysisResponse ? (
-                    <div className="prose prose-invert prose-xs max-w-none text-slate-300">
-                      <MarkdownReport markdown={analysisResponse.reportMarkdown} />
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center justify-center p-12 text-center text-slate-600 font-mono select-none">
-                      <FileText size={26} className="text-slate-700 mb-2" />
-                      <p className="text-xs tracking-wider uppercase">
-                        NO WRITTEN REPORT GENERATED
-                      </p>
-                      <p className="text-[10px] text-slate-500 font-sans mt-0.5">
-                        Please import/record and allow the model to analyze your acoustic structure.
-                      </p>
-                    </div>
+              {analyzingState.loading && !analysisResponse ? (
+                <div
+                  data-testid="analysis-in-progress-panel"
+                  className="flex flex-col items-center justify-center p-10 text-center bg-[#0d121a] border border-slate-800/60 rounded-xl"
+                >
+                  <div className="animate-spin rounded-full h-7 w-7 border-2 border-cyan-400 border-t-transparent mb-3" />
+                  <p className="text-xs font-mono text-cyan-300 tracking-wider uppercase">
+                    ANALYZING ACOUSTIC PROFILE WITH {activeModel.toUpperCase()}...
+                  </p>
+                  <p className="text-[11px] text-slate-400 font-sans mt-1 max-w-md leading-relaxed">
+                    {transportMeta?.downsampled
+                      ? `Transmitting ${formatBytes(transportMeta.payloadSizeBytes)} 16 kHz mono preview (downsampled from ${formatBytes(transportMeta.originalSizeBytes)} master) alongside full-bandwidth ${rawAudioFeatures?.sampleRate ?? 48000} Hz measurements.`
+                      : `Transmitting audio payload (${formatBytes(transportMeta?.payloadSizeBytes ?? rawAudioFeatures?.fileSize ?? 0)}) and client-side spectral measurements for AI critique.`}
+                  </p>
+                </div>
+              ) : analyzingState.error && !analysisResponse ? (
+                <div className="flex flex-col items-center justify-center p-10 text-center bg-rose-950/20 border border-rose-900/50 rounded-xl">
+                  <AlertCircle size={26} className="text-rose-400 mb-2" />
+                  <p className="text-xs font-mono text-rose-300 tracking-wider uppercase">
+                    AI DIAGNOSTIC REQUEST FAILED
+                  </p>
+                  <p className="text-[11px] text-rose-200/80 font-mono mt-1 max-w-md">
+                    {analyzingState.error}
+                  </p>
+                  {lastAnalyzeRequest && (
+                    <button
+                      type="button"
+                      onClick={handleRetryAnalysis}
+                      className="mt-4 flex items-center gap-1.5 px-4 py-2 bg-rose-900/50 hover:bg-rose-800/60 border border-rose-700/60 rounded-lg text-xs font-mono font-bold text-rose-100 transition cursor-pointer"
+                    >
+                      <RefreshCw size={13} />
+                      Retry AI Analysis
+                    </button>
                   )}
                 </div>
-              )}
+              ) : (
+                <>
+                  {activeReportTab === "critique" && (
+                    <CritiqueView critique={analysisResponse?.critique ?? null} />
+                  )}
 
-              {activeReportTab === "studio" && (
-                <div className="space-y-4">
-                  {analysisResponse ? (
-                    <>
-                      <div className="p-3.5 bg-[#0f141c]/80 border border-slate-800 rounded-xl">
-                        <span className="text-xs font-mono font-bold text-slate-300 block mb-2">
-                          💡 Quick Adapt Shortcut Presets
-                        </span>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {SUGGESTIONS.map((s) => (
-                            <button
-                              type="button"
-                              key={s.label}
-                              onClick={() => handleRefineMastering(s.prompt)}
-                              className="px-3 py-2 bg-[#17202d] hover:bg-[#1e2a3c] border border-slate-800 text-slate-300 text-left text-[11px] font-mono rounded-lg transition-all hover:-translate-y-0.5 active:translate-y-0 text-ellipsis truncate"
-                              disabled={refinementState.loading}
-                            >
-                              {s.label}
-                            </button>
-                          ))}
+                  {activeReportTab === "markdown" && (
+                    <div className="bg-[#0b0e12] border border-slate-900 rounded-xl p-4 leading-relaxed max-w-full overflow-x-hidden">
+                      {analysisResponse ? (
+                        <div className="prose prose-invert prose-xs max-w-none text-slate-300">
+                          <MarkdownReport markdown={analysisResponse.reportMarkdown} />
                         </div>
-                      </div>
-
-                      {refinementState.error && (
-                        <div className="bg-rose-950/40 text-rose-200 border border-rose-900/60 px-3 py-2 rounded-lg text-xs font-mono">
-                          Error: {refinementState.error}
+                      ) : (
+                        <div className="flex flex-col items-center justify-center p-12 text-center text-slate-600 font-mono select-none">
+                          <FileText size={26} className="text-slate-700 mb-2" />
+                          <p className="text-xs tracking-wider uppercase">
+                            NO WRITTEN REPORT GENERATED
+                          </p>
+                          <p className="text-[10px] text-slate-500 font-sans mt-0.5">
+                            Please import/record and allow the model to analyze your acoustic
+                            structure.
+                          </p>
                         </div>
                       )}
-
-                      <div className="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
-                        <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-widest block mb-1">
-                          Active Mastering Target Plan:
-                        </span>
-                        <p className="text-xs font-sans text-slate-300 leading-relaxed font-semibold">
-                          Gain:{" "}
-                          <span className="text-cyan-400">
-                            {pipeline.masteringPlan.gainDb > 0 ? "+" : ""}
-                            {pipeline.masteringPlan.gainDb}dB
-                          </span>
-                          , HPF Cutoff:{" "}
-                          <span className="text-indigo-400">
-                            {pipeline.masteringPlan.highpassHz}Hz
-                          </span>
-                          , LPF Cutoff:{" "}
-                          <span className="text-indigo-400">
-                            {pipeline.masteringPlan.lowpassHz}Hz
-                          </span>
-                          , Bass Boost:{" "}
-                          <span className="text-emerald-400">
-                            {pipeline.masteringPlan.eq.bass.gain}dB
-                          </span>
-                          , Mid Boost:{" "}
-                          <span className="text-blue-400">
-                            {pipeline.masteringPlan.eq.mid.gain}dB
-                          </span>
-                          , Treble Boost:{" "}
-                          <span className="text-cyan-400">
-                            {pipeline.masteringPlan.eq.treble.gain}dB
-                          </span>
-                        </p>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="flex flex-col items-center justify-center p-12 text-center text-slate-600 font-mono select-none">
-                      <Sparkles size={26} className="text-slate-700 mb-2" />
-                      <p className="text-xs tracking-wider uppercase">STUDIO STANDBY</p>
-                      <p className="text-[10px] text-slate-500 font-sans mt-0.5">
-                        Acoustic models must be analyzed before entering parameter adaptation modes.
-                      </p>
                     </div>
                   )}
-                </div>
+
+                  {activeReportTab === "studio" && (
+                    <div className="space-y-4">
+                      {analysisResponse ? (
+                        <>
+                          <div className="p-3.5 bg-[#0f141c]/80 border border-slate-800 rounded-xl">
+                            <span className="text-xs font-mono font-bold text-slate-300 block mb-2">
+                              💡 Quick Adapt Shortcut Presets
+                            </span>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {SUGGESTIONS.map((s) => (
+                                <button
+                                  type="button"
+                                  key={s.label}
+                                  onClick={() => handleRefineMastering(s.prompt)}
+                                  className="px-3 py-2 bg-[#17202d] hover:bg-[#1e2a3c] border border-slate-800 text-slate-300 text-left text-[11px] font-mono rounded-lg transition-all hover:-translate-y-0.5 active:translate-y-0 text-ellipsis truncate"
+                                  disabled={refinementState.loading}
+                                >
+                                  {s.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {refinementState.error && (
+                            <div className="bg-rose-950/40 text-rose-200 border border-rose-900/60 px-3 py-2 rounded-lg text-xs font-mono">
+                              Error: {refinementState.error}
+                            </div>
+                          )}
+
+                          <div className="p-3 bg-slate-950/40 border border-slate-800 rounded-xl">
+                            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase tracking-widest block mb-1">
+                              Active Mastering Target Plan:
+                            </span>
+                            <p className="text-xs font-sans text-slate-300 leading-relaxed font-semibold">
+                              Gain:{" "}
+                              <span className="text-cyan-400">
+                                {pipeline.masteringPlan.gainDb > 0 ? "+" : ""}
+                                {pipeline.masteringPlan.gainDb}dB
+                              </span>
+                              , HPF Cutoff:{" "}
+                              <span className="text-indigo-400">
+                                {pipeline.masteringPlan.highpassHz}Hz
+                              </span>
+                              , LPF Cutoff:{" "}
+                              <span className="text-indigo-400">
+                                {pipeline.masteringPlan.lowpassHz}Hz
+                              </span>
+                              , Bass Boost:{" "}
+                              <span className="text-emerald-400">
+                                {pipeline.masteringPlan.eq.bass.gain}dB
+                              </span>
+                              , Mid Boost:{" "}
+                              <span className="text-blue-400">
+                                {pipeline.masteringPlan.eq.mid.gain}dB
+                              </span>
+                              , Treble Boost:{" "}
+                              <span className="text-cyan-400">
+                                {pipeline.masteringPlan.eq.treble.gain}dB
+                              </span>
+                            </p>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex flex-col items-center justify-center p-12 text-center text-slate-600 font-mono select-none">
+                          <Sparkles size={26} className="text-slate-700 mb-2" />
+                          <p className="text-xs tracking-wider uppercase">STUDIO STANDBY</p>
+                          <p className="text-[10px] text-slate-500 font-sans mt-0.5">
+                            Acoustic models must be analyzed before entering parameter adaptation
+                            modes.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 

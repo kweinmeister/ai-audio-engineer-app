@@ -3,19 +3,82 @@
  * and mastering refinement endpoints, validated with Zod schemas.
  */
 
+import type { z } from "zod";
 import {
+  type AnalyzeRequest,
   type AnalyzeResponse,
   AnalyzeResponseSchema,
   type AppConfig,
   AppConfigSchema,
   type AudioCritique,
-  type AudioFeatures,
   DEFAULT_GEMINI_MODEL,
   type MasteringPlan,
   type RefineResponse,
   RefineResponseSchema,
 } from "../types";
 import { getErrorMessage } from "./errors";
+
+const ANALYZE_TIMEOUT_MS = 90_000;
+const REFINE_TIMEOUT_MS = 60_000;
+
+function isTimeoutOrAbortError(error: unknown): boolean {
+  return (
+    error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")
+  );
+}
+
+async function postJson<T>(
+  url: string,
+  payload: unknown,
+  schema: z.ZodType<T>,
+  options: {
+    timeoutMs: number;
+    errorLabel: string;
+    externalSignal?: AbortSignal;
+  },
+): Promise<T> {
+  const { timeoutMs, errorLabel, externalSignal } = options;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = externalSignal ? AbortSignal.any([timeoutSignal, externalSignal]) : timeoutSignal;
+
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal,
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      let errorMessage = response.status
+        ? `${errorLabel} server error (HTTP ${response.status}).`
+        : `${errorLabel} server error.`;
+      try {
+        const errData = await response.json();
+        if (errData?.error) {
+          errorMessage = errData.error;
+        }
+      } catch (_jsonErr) {
+        // Fall back to default message if JSON parsing fails
+      }
+      throw new Error(errorMessage);
+    }
+
+    const rawJson = await response.json();
+    return schema.parse(rawJson);
+  } catch (error) {
+    if (externalSignal?.aborted) {
+      throw error;
+    }
+    if (isTimeoutOrAbortError(error)) {
+      const timeoutSeconds = Math.round(timeoutMs / 1000);
+      throw new Error(
+        `${errorLabel} request timed out after ${timeoutSeconds} seconds. Please retry.`,
+      );
+    }
+    throw new Error(getErrorMessage(error, `${errorLabel} server error.`));
+  }
+}
 
 /**
  * Fetch server runtime configuration including the active Gemini model identifier.
@@ -37,39 +100,21 @@ export async function fetchAppConfig(): Promise<AppConfig> {
  * Send audio feature statistics and optional audio data to the backend analysis route.
  */
 export async function analyzeAudio(
-  features: AudioFeatures,
-  base64Audio?: string,
-  mimeType?: string,
+  request: AnalyzeRequest,
+  signal?: AbortSignal,
 ): Promise<AnalyzeResponse> {
-  try {
-    const response = await fetch("/api/analyze", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        features,
-        base64Audio,
-        mimeType,
-      }),
-    });
+  const body: AnalyzeRequest = {
+    features: request.features,
+    base64Audio: request.base64Audio,
+    mimeType: request.mimeType,
+    ...(request.previewDownsampled ? { previewDownsampled: true } : {}),
+  };
 
-    if (!response.ok) {
-      let errorMessage = "Analysis server error.";
-      try {
-        const errData = await response.json();
-        if (errData?.error) {
-          errorMessage = errData.error;
-        }
-      } catch (_jsonErr) {
-        // Fall back to default message if JSON parsing fails
-      }
-      throw new Error(errorMessage);
-    }
-
-    const rawJson = await response.json();
-    return AnalyzeResponseSchema.parse(rawJson);
-  } catch (error) {
-    throw new Error(getErrorMessage(error, "Analysis server error."));
-  }
+  return postJson("/api/analyze", body, AnalyzeResponseSchema, {
+    timeoutMs: ANALYZE_TIMEOUT_MS,
+    errorLabel: "Analysis",
+    externalSignal: signal,
+  });
 }
 
 /**
@@ -80,33 +125,17 @@ export async function refineMasteringPlan(
   userFeedback: string,
   critique?: AudioCritique | null,
 ): Promise<RefineResponse> {
-  try {
-    const response = await fetch("/api/refine", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        currentPlan,
-        userFeedback,
-        critique: critique ?? undefined,
-      }),
-    });
-
-    if (!response.ok) {
-      let errorMessage = "Refinement server error.";
-      try {
-        const errData = await response.json();
-        if (errData?.error) {
-          errorMessage = errData.error;
-        }
-      } catch (_jsonErr) {
-        // Fall back to default message
-      }
-      throw new Error(errorMessage);
-    }
-
-    const rawJson = await response.json();
-    return RefineResponseSchema.parse(rawJson);
-  } catch (error) {
-    throw new Error(getErrorMessage(error, "Refinement server error."));
-  }
+  return postJson(
+    "/api/refine",
+    {
+      currentPlan,
+      userFeedback,
+      critique: critique ?? undefined,
+    },
+    RefineResponseSchema,
+    {
+      timeoutMs: REFINE_TIMEOUT_MS,
+      errorLabel: "Refinement",
+    },
+  );
 }
