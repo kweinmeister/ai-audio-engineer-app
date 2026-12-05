@@ -33,9 +33,9 @@ export function estimateWavSizeBytes(
   bitDepth: 16 | 24,
 ): number {
   const bytesPerSample = bitDepth / 8;
-  const numFrames = Math.floor(durationSec * sampleRate);
+  const numFrames = Math.max(0, Math.round(durationSec * sampleRate));
   const dataSizeBytes = numFrames * channels * bytesPerSample;
-  return 44 + dataSizeBytes;
+  return 44 + dataSizeBytes + (dataSizeBytes % 2);
 }
 
 /**
@@ -70,8 +70,8 @@ export function normalizeAudioBufferPeaks(buffer: AudioBuffer, targetCeilingDb: 
     }
   }
 
-  // If completely silent, return without modification
-  if (maxPeak <= 0) return;
+  // If completely silent or target ceiling is non-finite, return without modification
+  if (!(maxPeak > 0) || !Number.isFinite(targetCeilingDb)) return;
 
   const targetLinear = 10 ** (targetCeilingDb / 20);
   const scale = targetLinear / maxPeak;
@@ -99,14 +99,15 @@ export function encodeWav(buffer: AudioBuffer, options: EncodeWavOptions = {}): 
   const blockAlign = numChannels * bytesPerSample;
   const byteRate = sampleRate * blockAlign;
   const dataSize = numFrames * blockAlign;
-  const totalSize = 44 + dataSize;
+  const padByte = dataSize % 2;
+  const totalSize = 44 + dataSize + padByte;
 
   const arrayBuffer = new ArrayBuffer(totalSize);
   const view = new DataView(arrayBuffer);
 
   // RIFF Header
   writeAscii(view, 0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
+  view.setUint32(4, 36 + dataSize + padByte, true);
   writeAscii(view, 8, "WAVE");
 
   // "fmt " Subchunk
@@ -138,13 +139,10 @@ export function encodeWav(buffer: AudioBuffer, options: EncodeWavOptions = {}): 
 
         // Apply Triangular Probability Density Function (TPDF) dither for 16-bit
         if (dither) {
-          const ditherVal = (Math.random() - Math.random()) / 32768;
-          sample += ditherVal;
+          sample += (Math.random() - Math.random()) / 32768;
         }
 
-        // Clamp to [-1.0, 1.0]
-        const clamped = Math.max(-1, Math.min(1, sample));
-        const intSample = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+        const intSample = Math.max(-32768, Math.min(32767, Math.round(sample * 32768)));
 
         view.setInt16(offset, intSample, true);
         offset += 2;
@@ -154,10 +152,10 @@ export function encodeWav(buffer: AudioBuffer, options: EncodeWavOptions = {}): 
     // 24-bit PCM (3 bytes per sample, little-endian)
     for (let i = 0; i < numFrames; i++) {
       for (let c = 0; c < numChannels; c++) {
-        const sample = channels[c][i];
-        const clamped = Math.max(-1, Math.min(1, sample));
-        const intSample =
-          clamped < 0 ? Math.round(clamped * 8388608) : Math.round(clamped * 8388607);
+        const intSample = Math.max(
+          -8388608,
+          Math.min(8388607, Math.round(channels[c][i] * 8388608)),
+        );
 
         view.setUint8(offset, intSample & 0xff);
         view.setUint8(offset + 1, (intSample >> 8) & 0xff);

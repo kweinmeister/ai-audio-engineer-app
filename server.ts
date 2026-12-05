@@ -1,9 +1,9 @@
 import path from "node:path";
-import { GoogleGenAI, type Part, Type } from "@google/genai";
+import { GoogleGenAI, type Part } from "@google/genai";
 import dotenv from "dotenv";
 import express, { type Request, type Response } from "express";
-import { createServer as createViteServer } from "vite";
 import { getErrorMessage } from "./src/lib/errors";
+import { ANALYZE_RESPONSE_SCHEMA, REFINE_RESPONSE_SCHEMA } from "./src/lib/geminiSchema";
 import {
   AnalyzeRequestSchema,
   AnalyzeResponseSchema,
@@ -14,23 +14,46 @@ import {
 
 dotenv.config();
 
-// Initialize Gemini Client
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      "User-Agent": "aistudio-build",
-    },
-  },
-});
+export interface GeminiModelsBoundary {
+  generateContent(params: {
+    model: string;
+    contents: Part[] | string;
+    config?: {
+      responseMimeType?: string;
+      responseSchema?: unknown;
+    };
+  }): Promise<{ text?: string }>;
+}
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+/**
+ * Parse a valid TCP port (1..65535) from an environment string, defaulting to 3000.
+ */
+export function parseServerPort(rawPort?: string): number {
+  const trimmed = rawPort?.trim() ?? "";
+  if (!/^\d+$/.test(trimmed)) {
+    return 3000;
+  }
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 3000;
+}
 
-import { MASTERING_PLAN_SCHEMA } from "./src/lib/geminiSchema";
+/**
+ * Normalize an API key environment variable, treating empty or whitespace-only values as unset.
+ */
+export function resolveApiKey(rawKey?: string): string | undefined {
+  const trimmed = rawKey?.trim();
+  return trimmed ? trimmed : undefined;
+}
 
-async function startServer() {
+/**
+ * Build the Express application with JSON body limits and /api/* routes.
+ */
+export function createApiApp(deps: {
+  models: GeminiModelsBoundary;
+  modelName: string;
+}): express.Express {
+  const { models, modelName } = deps;
   const app = express();
-  const PORT = 3000;
 
   // Set limits large enough for base64 sound payloads
   app.use(express.json({ limit: "50mb" }));
@@ -38,7 +61,7 @@ async function startServer() {
 
   // API Config route: Expose dynamic server runtime configuration
   app.get("/api/config", (_req: Request, res: Response) => {
-    res.json({ model: GEMINI_MODEL });
+    res.json({ model: modelName });
   });
 
   // API Analyze route
@@ -52,8 +75,10 @@ async function startServer() {
         });
       }
 
-      const { features, base64Audio, mimeType } = parsedRequest.data;
-      console.log(`Analyzing audio file: ${features.fileName} (${features.fileSize} bytes)`);
+      const { features, base64Audio, mimeType, previewDownsampled } = parsedRequest.data;
+      console.log(
+        `Analyzing audio file: ${features.fileName} (${features.fileSize} bytes${previewDownsampled ? ", 16kHz mono transport preview" : ""})`,
+      );
 
       // Assemble content parts
       const parts: Part[] = [];
@@ -67,6 +92,10 @@ async function startServer() {
           },
         });
       }
+
+      const transportNote = previewDownsampled
+        ? `\nNote: The attached audio preview was anti-alias resampled to 16 kHz mono for network transport, while the statistical measurements above were extracted from the full-resolution ${features.sampleRate} Hz master buffer. Rely on the full-resolution measurements above when judging ultrasonic/high-treble extension, low-pass filtering, and 10 kHz treble EQ.\n`
+        : "";
 
       // Add detailed analytical instruction
       parts.push({
@@ -82,7 +111,7 @@ Here are the audio statistical measurements analyzed from the reader engine:
 - Extracted Noise Floor: ${features.estimatedNoiseFloorDb.toFixed(2)} dBFS
 - Digital Clipping Detected: ${features.clippingDetected ? "YES" : "NO"}
 - Sensed Frequency Peak Bands: ${features.frequencyPeaks.join(", ")} Hz
-
+${transportNote}
 TARGET INDUSTRY STANDARDS:
 - Streaming Platforms: Target ~ -14 LUFS with -1.0 dBFS True Peak ceiling.
 - Podcasts and Spoken Word (AES TD1004): Target -16 LUFS (stereo) / -19 LUFS (mono), highpass low-cut at 60-100 Hz.
@@ -97,52 +126,12 @@ TASK:
 4. Provide a beautifully written Markdown Report summarizing findings and explains how the mastering chain solves the issues. Format with markdown headings (###), bullet points (- ), and numbered lists (1. ). Write in natural, professional sentence case (do NOT write in ALL CAPS or emit literal escaped sequences like \\N).`,
       });
 
-      const responseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          score: {
-            type: Type.INTEGER,
-            description:
-              "Audio Quality Score from 0 (very poor) to 100 (professional studio level).",
-          },
-          critique: {
-            type: Type.OBJECT,
-            properties: {
-              hiss: { type: Type.STRING, description: "Analysis of high frequency noise/hiss." },
-              hum: {
-                type: Type.STRING,
-                description: "Analysis of low frequency rumbling or humming.",
-              },
-              clipping: {
-                type: Type.STRING,
-                description: "Analysis of clipping, distortion, or oversaturation levels.",
-              },
-              dynamicRange: {
-                type: Type.STRING,
-                description: "Analysis of dynamics, consistency, and volume variance.",
-              },
-              generalComments: {
-                type: Type.STRING,
-                description: "General summary comments about raw recording context and gear.",
-              },
-            },
-            required: ["hiss", "hum", "clipping", "dynamicRange", "generalComments"],
-          },
-          masteringPlan: MASTERING_PLAN_SCHEMA,
-          reportMarkdown: {
-            type: Type.STRING,
-            description: "Comprehensive client report explaining technical findings.",
-          },
-        },
-        required: ["score", "critique", "masteringPlan", "reportMarkdown"],
-      };
-
-      const result = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const result = await models.generateContent({
+        model: modelName,
         contents: parts,
         config: {
           responseMimeType: "application/json",
-          responseSchema: responseSchema,
+          responseSchema: ANALYZE_RESPONSE_SCHEMA,
         },
       });
 
@@ -153,7 +142,7 @@ TASK:
       const cleanJson = JSON.parse(result.text.trim());
       const validatedResponse = AnalyzeResponseSchema.parse({
         ...cleanJson,
-        model: GEMINI_MODEL,
+        model: modelName,
       });
       res.json(validatedResponse);
     } catch (error) {
@@ -204,20 +193,12 @@ Recalculate the parameters to perfectly accommodate the user's feedback.
 - Set appropriate dB limits (EQ gains between -10dB and +10dB, gainDb between -12dB and +12dB).
 - Return the updated mastering plan parameters along with a refined explanation summarizing these changes.`;
 
-      const refineResponseSchema = {
-        type: Type.OBJECT,
-        properties: {
-          masteringPlan: MASTERING_PLAN_SCHEMA,
-        },
-        required: ["masteringPlan"],
-      };
-
-      const result = await ai.models.generateContent({
-        model: GEMINI_MODEL,
+      const result = await models.generateContent({
+        model: modelName,
         contents: prompt,
         config: {
           responseMimeType: "application/json",
-          responseSchema: refineResponseSchema,
+          responseSchema: REFINE_RESPONSE_SCHEMA,
         },
       });
 
@@ -236,9 +217,28 @@ Recalculate the parameters to perfectly accommodate the user's feedback.
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const ai = new GoogleGenAI({
+    apiKey: resolveApiKey(process.env.GEMINI_API_KEY),
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+  const modelName = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const app = createApiApp({ models: ai.models, modelName });
+  const PORT = parseServerPort(process.env.PORT);
+  const HOST =
+    process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
+
   // Client-Side setup (express static in production, vite in development)
   if (process.env.NODE_ENV !== "production") {
     console.log("Setting up Vite dev server middleware...");
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -253,9 +253,11 @@ Recalculate the parameters to perfectly accommodate the user's feedback.
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Server listening at http://localhost:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Server listening at http://${HOST}:${PORT}`);
   });
 }
 
-startServer();
+if (!process.env.VITEST) {
+  startServer();
+}

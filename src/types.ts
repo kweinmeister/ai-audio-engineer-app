@@ -28,35 +28,53 @@ export const AudioCritiqueSchema = z.object({
 });
 export type AudioCritique = z.infer<typeof AudioCritiqueSchema>;
 
+/** Canonical numeric bounds shared by Zod runtime schemas and Gemini structured output schemas. */
+export const DSP_LIMITS = {
+  score: { min: 0, max: 100 },
+  eqHz: { min: 20, max: 22000 },
+  eqGainDb: { min: -18, max: 18 },
+  gainDb: { min: -24, max: 24 },
+  highpassHz: { min: 0, max: 500 },
+  lowpassHz: { min: 1000, max: 22000 },
+  compressorThresholdDb: { min: -60, max: 0 },
+  compressorRatio: { min: 1.0, max: 20.0 },
+} as const;
+
 export const EqBandSchema = z.object({
   /** Frequency in Hz (audible human spectrum 20 Hz - 22 kHz; 80 Hz bass, 1 kHz mid, 10 kHz treble). */
-  hz: z.number().min(20).max(22000),
+  hz: z.number().min(DSP_LIMITS.eqHz.min).max(DSP_LIMITS.eqHz.max),
   /** Gain adjustment in dB (standard mastering bell range ±18 dB; subtle moves ±1 to ±4 dB). */
-  gain: z.number().min(-18).max(18),
+  gain: z.number().min(DSP_LIMITS.eqGainDb.min).max(DSP_LIMITS.eqGainDb.max),
 });
 export type EqBand = z.infer<typeof EqBandSchema>;
 
 export const MasteringPlanSchema = z.object({
   /** Pre-amp / makeup gain in dB (±24 dB range; standard console fader ±12 dB). */
-  gainDb: z.number().min(-24).max(24),
+  gainDb: z.number().min(DSP_LIMITS.gainDb.min).max(DSP_LIMITS.gainDb.max),
   /** Highpass cutoff in Hz (sub-rumble 20-40 Hz, vocal plosives 60-100 Hz; 0 Hz bypasses). */
-  highpassHz: z.number().min(0).max(500),
+  highpassHz: z.number().min(DSP_LIMITS.highpassHz.min).max(DSP_LIMITS.highpassHz.max),
   /** Lowpass cutoff in Hz (tape hiss / RF cut 14-18 kHz; >= 20000 Hz bypasses). */
-  lowpassHz: z.number().min(1000).max(22000),
+  lowpassHz: z.number().min(DSP_LIMITS.lowpassHz.min).max(DSP_LIMITS.lowpassHz.max),
   eq: z.object({
     bass: EqBandSchema,
     mid: EqBandSchema,
     treble: EqBandSchema,
   }),
   /** Compressor threshold in dBFS (-60 to 0 dBFS; typical mastering bus -30 to -6 dBFS). */
-  compressorThreshold: z.number().min(-60).max(0),
+  compressorThreshold: z
+    .number()
+    .min(DSP_LIMITS.compressorThresholdDb.min)
+    .max(DSP_LIMITS.compressorThresholdDb.max),
   /** Compressor ratio (1.0 to 20.0; 1.0:1 is bypass, 1.2:1-2.5:1 is mastering glue, >10:1 is limiting). */
-  compressorRatio: z.number().min(1.0).max(20.0),
+  compressorRatio: z
+    .number()
+    .min(DSP_LIMITS.compressorRatio.min)
+    .max(DSP_LIMITS.compressorRatio.max),
   planDescription: z.string(),
 });
 export type MasteringPlan = z.infer<typeof MasteringPlanSchema>;
 
-export const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen";
 
 export const AppConfigSchema = z.object({
   model: z.string().min(1),
@@ -64,7 +82,7 @@ export const AppConfigSchema = z.object({
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export const AnalyzeResponseSchema = z.object({
-  score: z.number().min(0).max(100),
+  score: z.number().min(DSP_LIMITS.score.min).max(DSP_LIMITS.score.max),
   critique: AudioCritiqueSchema,
   masteringPlan: MasteringPlanSchema,
   reportMarkdown: z.string(),
@@ -77,12 +95,27 @@ export const RefineResponseSchema = z.object({
 });
 export type RefineResponse = z.infer<typeof RefineResponseSchema>;
 
+export interface DiagnosticTransportMeta {
+  downsampled: boolean;
+  originalSizeBytes: number;
+  payloadSizeBytes: number;
+  sampleRateHz: number;
+  truncatedDurationSec: number | null;
+}
+
 export const AnalyzeRequestSchema = z.object({
   features: AudioFeaturesSchema,
   base64Audio: z.string().optional(),
   mimeType: z.string().optional(),
+  previewDownsampled: z.boolean().optional(),
 });
 export type AnalyzeRequest = z.infer<typeof AnalyzeRequestSchema>;
+
+export interface DecodedAudioIntake {
+  request: AnalyzeRequest;
+  audioBuffer: AudioBuffer;
+  transportMeta: DiagnosticTransportMeta;
+}
 
 export const RefineRequestSchema = z.object({
   currentPlan: MasteringPlanSchema,

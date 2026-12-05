@@ -76,22 +76,23 @@ export function analyzeAudioBuffer(
 
   // Estimate Noise Floor (finding the quietest 100ms segment RMS value)
   const segmentSize = Math.floor(sampleRate * 0.1); // 100ms segment
-  let minRmsValue = 1.0;
+  let minRmsValue = Number.POSITIVE_INFINITY;
 
   if (segmentSize > 0) {
-    for (let start = 0; start < leftChannelData.length - segmentSize; start += segmentSize) {
+    for (let start = 0; start + segmentSize <= leftChannelData.length; start += segmentSize) {
       let sumSq = 0;
       for (let j = start; j < start + segmentSize; j++) {
         sumSq += leftChannelData[j] * leftChannelData[j];
       }
       const segRms = Math.sqrt(sumSq / segmentSize);
-      if (segRms < minRmsValue && segRms > 0.0001) {
-        minRmsValue = segRms;
+      if (segRms > 0) {
+        minRmsValue = Math.min(minRmsValue, segRms);
       }
     }
   }
-  const estimatedNoiseFloorDb =
-    minRmsValue < 1.0 ? 20 * Math.log10(minRmsValue) : DEFAULT_NOISE_FLOOR_DB;
+  const estimatedNoiseFloorDb = Number.isFinite(minRmsValue)
+    ? 20 * Math.log10(minRmsValue)
+    : DEFAULT_NOISE_FLOOR_DB;
 
   // Zero-crossing peak rate or prominent voice frequencies
   // Let's create an approximate frequency pitch analysis model
@@ -103,7 +104,7 @@ export function analyzeAudioBuffer(
   }
   const avgFrequencyHz =
     leftChannelData.length > 0
-      ? Math.min(12000, Math.floor((zeroCrossings * sampleRate) / (2 * leftChannelData.length)))
+      ? Math.min(12000, Math.floor((zeroCrossings * sampleRate) / leftChannelData.length))
       : 0;
 
   // Generate peak bands based on average frequency crossing rate

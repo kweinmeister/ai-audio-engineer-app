@@ -109,18 +109,32 @@ describe("Zod validation schemas", () => {
   });
 
   describe("AnalyzeRequestSchema", () => {
-    it("parses valid analyze request", () => {
+    it.each([
+      { label: "without previewDownsampled", extra: {} },
+      { label: "with previewDownsampled=true", extra: { previewDownsampled: true } },
+      { label: "with previewDownsampled=false", extra: { previewDownsampled: false } },
+    ])("parses valid analyze request $label", ({ extra }) => {
       const parsed = AnalyzeRequestSchema.safeParse({
         features: validFeatures,
         base64Audio: "abc",
         mimeType: "audio/wav",
+        ...extra,
       });
       expect(parsed.success).toBe(true);
     });
 
-    it("rejects when features are missing", () => {
-      const parsed = AnalyzeRequestSchema.safeParse({});
-      expect(parsed.success).toBe(false);
+    it.each([
+      { label: "missing features", payload: {} },
+      {
+        label: "non-boolean previewDownsampled string",
+        payload: { features: validFeatures, previewDownsampled: "yes" },
+      },
+      {
+        label: "null previewDownsampled",
+        payload: { features: validFeatures, previewDownsampled: null },
+      },
+    ])("rejects invalid analyze request ($label)", ({ payload }) => {
+      expect(AnalyzeRequestSchema.safeParse(payload).success).toBe(false);
     });
   });
 
@@ -156,10 +170,10 @@ describe("Zod validation schemas", () => {
 
   describe("AppConfigSchema", () => {
     it("validates config with model string", () => {
-      const parsed = AppConfigSchema.safeParse({ model: "gemini-3.8-flash" });
+      const parsed = AppConfigSchema.safeParse({ model: "gemini-4-hydrogen" });
       expect(parsed.success).toBe(true);
       if (parsed.success) {
-        expect(parsed.data.model).toBe("gemini-3.8-flash");
+        expect(parsed.data.model).toBe("gemini-4-hydrogen");
       }
     });
 
@@ -176,11 +190,11 @@ describe("Zod validation schemas", () => {
         critique: validCritique,
         masteringPlan: DEFAULT_MASTERING_PLAN,
         reportMarkdown: "# Report",
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
       });
       expect(parsed.success).toBe(true);
       if (parsed.success) {
-        expect(parsed.data.model).toBe("gemini-3.8-flash");
+        expect(parsed.data.model).toBe("gemini-4-hydrogen");
       }
     });
   });

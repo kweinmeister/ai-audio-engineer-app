@@ -1,16 +1,25 @@
 /** Format a duration in seconds as `m:ss`. */
 export function formatSecs(val: number): string {
-  const totalSecs = Number.isFinite(val) && val > 0 ? val : 0;
-  const mins = Math.floor(totalSecs / 60);
-  const secs = Math.floor(totalSecs % 60);
+  if (!Number.isFinite(val) || val <= 0) return "0:00";
+  const mins = Math.floor(val / 60);
+  const secs = Math.floor(val % 60);
   return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
 }
 
 /** Format a byte count as a human readable size (Bytes, KB, or MB). */
 export function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB"];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-  return `${parseFloat((bytes / k ** i).toFixed(2))} ${sizes[i]}`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 Bytes";
+  const units = ["Bytes", "KB", "MB"];
+  const scaleToUnit = (idx: number) => Number((bytes / 1024 ** idx).toFixed(2));
+
+  let unitIndex = Math.min(
+    Math.max(0, Math.floor(Math.log(bytes) / Math.log(1024))),
+    units.length - 1,
+  );
+  let scaled = scaleToUnit(unitIndex);
+  if (scaled >= 1024 && unitIndex < units.length - 1) {
+    unitIndex++;
+    scaled = scaleToUnit(unitIndex);
+  }
+  return `${scaled} ${units[unitIndex]}`;
 }

@@ -1,11 +1,19 @@
-import { AlertCircle, Mic, Sparkles, Trash2, Upload } from "lucide-react";
+import { AlertCircle, Info, Mic, Sparkles, Trash2, Upload } from "lucide-react";
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { analyzeAudioBuffer } from "../lib/audioAnalysis";
 import { decodeAudioDataWithAutoClose } from "../lib/audioContext";
+import {
+  blobToBase64,
+  MAX_INLINE_AUDIO_BYTES,
+  prepareDiagnosticAudioPayload,
+} from "../lib/audioTransport";
 import { getErrorMessage } from "../lib/errors";
-import { formatSecs } from "../lib/format";
-import type { AudioFeatures } from "../types";
+import { formatBytes, formatSecs } from "../lib/format";
+import type { DecodedAudioIntake, DiagnosticTransportMeta } from "../types";
+
+const DEFAULT_LOADING_DETAIL =
+  "Reading digital frames, calculating levels, finding clipping peaks...";
 
 /**
  * Determine supported audio MIME type for MediaRecorder.
@@ -26,24 +34,22 @@ function getSupportedMimeType(): string | undefined {
 }
 
 interface AudioAnalyzerDeckProps {
-  onAnalysisComplete: (
-    features: AudioFeatures,
-    base64Data: string,
-    mimeType: string,
-    audioBuffer: AudioBuffer,
-  ) => void;
+  onAnalysisComplete: (intake: DecodedAudioIntake) => void;
   audioBuffer: AudioBuffer | null;
+  transportMeta?: DiagnosticTransportMeta | null;
   onClear?: () => void;
 }
 
 export default function AudioAnalyzerDeck({
   onAnalysisComplete,
   audioBuffer,
+  transportMeta,
   onClear,
 }: AudioAnalyzerDeckProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [recordTime, setRecordTime] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState<string>(DEFAULT_LOADING_DETAIL);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [_micStream, setMicStream] = useState<MediaStream | null>(null);
@@ -83,9 +89,62 @@ export default function AudioAnalyzerDeck({
     }
   };
 
+  // Shared intake pipeline for uploaded files and microphone recordings
+  const ingestAudioSource = async (sourceFile: File, sourceLabel: "master" | "recording") => {
+    setLoadingDetail(DEFAULT_LOADING_DETAIL);
+    const arrayBuffer = await sourceFile.arrayBuffer();
+
+    let decodedBuffer: AudioBuffer;
+    try {
+      decodedBuffer = await decodeAudioDataWithAutoClose(arrayBuffer);
+    } catch (_decodeErr) {
+      throw new Error("Could not decode audio data. Please ensure it is a valid MP3, WAV, or Ogg.");
+    }
+
+    const effectiveMimeType = sourceFile.type || "audio/wav";
+    const features = analyzeAudioBuffer(
+      decodedBuffer,
+      sourceFile.name,
+      sourceFile.size,
+      effectiveMimeType,
+    );
+
+    if (sourceFile.size > MAX_INLINE_AUDIO_BYTES) {
+      setLoadingDetail(
+        `Downsampling ${formatBytes(sourceFile.size)} ${sourceLabel} to a 16 kHz mono preview for cloud AI transport...`,
+      );
+    }
+    const prepared = await prepareDiagnosticAudioPayload(
+      sourceFile,
+      decodedBuffer,
+      effectiveMimeType,
+    );
+    const base64Audio = await blobToBase64(prepared.blob);
+
+    const meta: DiagnosticTransportMeta = {
+      downsampled: prepared.downsampled,
+      originalSizeBytes: prepared.originalSizeBytes,
+      payloadSizeBytes: prepared.payloadSizeBytes,
+      sampleRateHz: prepared.sampleRateHz,
+      truncatedDurationSec: prepared.truncatedDurationSec,
+    };
+
+    onAnalysisComplete({
+      request: {
+        features,
+        base64Audio,
+        mimeType: prepared.mimeType,
+        ...(prepared.downsampled ? { previewDownsampled: true } : {}),
+      },
+      audioBuffer: decodedBuffer,
+      transportMeta: meta,
+    });
+  };
+
   // Process the uploaded audio file and analyze it
   const processAudioFile = async (file: File) => {
     setLoading(true);
+    setLoadingDetail(DEFAULT_LOADING_DETAIL);
     setError(null);
     try {
       const isAudio =
@@ -96,45 +155,13 @@ export default function AudioAnalyzerDeck({
           "Invalid file type. Please upload a standard audio file (MP3, WAV, AIFF, FLAC, M4A, OGG).",
         );
       }
-
-      // Convert file to ArrayBuffer for Web Audio Decoding
-      const arrayBuffer = await file.arrayBuffer();
-
-      let decodedBuffer: AudioBuffer;
-      try {
-        decodedBuffer = await decodeAudioDataWithAutoClose(arrayBuffer);
-      } catch (_decodeErr) {
-        throw new Error(
-          "Could not decode audio data. Please ensure it is a valid MP3, WAV, or Ogg.",
-        );
-      }
-
-      // Perform deep client-side audio analysis
-      const features = analyzeAudioBuffer(decodedBuffer, file.name, file.size, file.type);
-
-      // Convert file to base64 audio to transmit to server
-      const base64Data = await convertBufferToBase64(file);
-
-      onAnalysisComplete(features, base64Data, file.type, decodedBuffer);
+      await ingestAudioSource(file, "master");
     } catch (err) {
       console.error(err);
       setError(getErrorMessage(err, "An error occurred while analyzing the audio file."));
     } finally {
       setLoading(false);
     }
-  };
-
-  const convertBufferToBase64 = (file: File | Blob): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const resultString = reader.result as string;
-        const base64Index = resultString.indexOf(",") + 1;
-        resolve(resultString.substring(base64Index));
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
   };
 
   // Microphone recording functions
@@ -163,6 +190,7 @@ export default function AudioAnalyzerDeck({
 
       mediaRecorder.onstop = async () => {
         setLoading(true);
+        setLoadingDetail(DEFAULT_LOADING_DETAIL);
         try {
           const effectiveMimeType = mimeType || mediaRecorder.mimeType || "audio/webm";
           const recordedBlob = new Blob(audioChunksRef.current, { type: effectiveMimeType });
@@ -174,19 +202,7 @@ export default function AudioAnalyzerDeck({
           const recordingFile = new File([recordedBlob], `microphone_rec_${Date.now()}.${ext}`, {
             type: effectiveMimeType,
           });
-
-          const arrayBuffer = await recordingFile.arrayBuffer();
-          const decodedBuffer = await decodeAudioDataWithAutoClose(arrayBuffer);
-
-          const features = analyzeAudioBuffer(
-            decodedBuffer,
-            recordingFile.name,
-            recordingFile.size,
-            recordingFile.type,
-          );
-          const base64Data = await convertBufferToBase64(recordingFile);
-
-          onAnalysisComplete(features, base64Data, recordingFile.type, decodedBuffer);
+          await ingestAudioSource(recordingFile, "recording");
         } catch (err) {
           console.error("Recording process failure: ", err);
           setError("Microphone processing failed. Try uploading a file instead.");
@@ -277,12 +293,10 @@ export default function AudioAnalyzerDeck({
       )}
 
       {loading ? (
-        <div className="flex flex-col items-center justify-center py-10 border border-dashed border-slate-800 rounded-lg bg-slate-950/40">
+        <div className="flex flex-col items-center justify-center py-10 border border-dashed border-slate-800 rounded-lg bg-slate-950/40 px-4 text-center">
           <div className="animate-spin rounded-full h-8 w-8 border-2 border-cyan-500 border-t-transparent mb-3"></div>
           <p className="text-sm font-mono text-cyan-400">DECIPHERING AUDIO WAVEFORM...</p>
-          <p className="text-xs text-slate-500 mt-1">
-            Reading digital frames, calculating levels, finding clipping peaks...
-          </p>
+          <p className="text-xs text-slate-500 mt-1">{loadingDetail}</p>
         </div>
       ) : isRecording ? (
         <div className="flex flex-col items-center justify-center py-10 border border-dashed border-red-900/60 rounded-lg bg-red-950/10">
@@ -338,7 +352,8 @@ export default function AudioAnalyzerDeck({
               Drag & drop your file here, or click to browse
             </p>
             <p className="text-[10px] text-slate-500 mt-1">
-              Supports MP3, WAV, AIFF, FLAC, M4A, OGG, WebM (Limit 15MB)
+              Supports MP3, WAV, AIFF, FLAC, M4A, OGG, WebM (Files &gt;14 MB auto-downsampled for AI
+              upload)
             </p>
           </div>
 
@@ -386,6 +401,33 @@ export default function AudioAnalyzerDeck({
               </p>
             </div>
           </div>
+          {transportMeta?.downsampled && (
+            <div
+              data-testid="transport-downsample-notice"
+              className="mt-3.5 bg-cyan-950/30 border border-cyan-800/50 rounded-lg px-3.5 py-2.5 text-[11px] text-cyan-200/90 flex items-start gap-2 leading-relaxed"
+            >
+              <Info size={14} className="text-cyan-400 mt-0.5 shrink-0" />
+              <div>
+                <span className="font-mono font-semibold text-cyan-300">
+                  Large file optimized for AI transport:
+                </span>{" "}
+                Sent a {formatBytes(transportMeta.payloadSizeBytes)} (
+                {(transportMeta.sampleRateHz / 1000).toFixed(0)} kHz mono WAV) preview instead of{" "}
+                {formatBytes(transportMeta.originalSizeBytes)} raw audio to stay within cloud upload
+                limits.
+                {transportMeta.truncatedDurationSec !== null && (
+                  <>
+                    {" "}
+                    Sampled the first {formatSecs(transportMeta.truncatedDurationSec)} for AI
+                    listening.
+                  </>
+                )}{" "}
+                Full {audioBuffer.sampleRate} Hz{" "}
+                {audioBuffer.numberOfChannels === 1 ? "mono" : "stereo"} audio is preserved locally
+                for DSP playback, spectral metrics, and lossless WAV export.
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
